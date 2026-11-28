@@ -740,7 +740,29 @@ async with Worker(
     )
 ```
 
-`TemporalNames(prefix="app.")` stores only the prefix as serializable data; `activities` / `workflows` are cached worker-local definitions. Names become `app.forkreduce.run_query`, `app.forkreduce.map_queries`, and `app.forkreduce.query_batch`. Empty prefixes return the original definitions. Namespacing preserves sandboxing, child/query IDs, hashes, custom batch choices and application hook names. Use the same documented passthrough sandbox runner for registration and replay. Custom workflows can pass `MapQueriesInput.activity_name` to `execute_query` when using these definitions.
+`TemporalNames(prefix="app.")` stores only the prefix as serializable data; `activities` / `workflows` are cached worker-local definitions for module-level registrations. Names become `app.forkreduce.run_query`, `app.forkreduce.map_queries`, and `app.forkreduce.query_batch`. Empty prefixes return the original definitions. Namespacing preserves sandboxing, child/query IDs, hashes, custom batch choices and application hook names. Use the same documented passthrough sandbox runner for registration and replay. Custom workflows can pass `MapQueriesInput.activity_name` to `execute_query` when using these definitions.
+
+To avoid process-wide mutable `set_*` globals when running isolated workers, bind stores and factories on a `TemporalRuntime` and register `runtime.workflows` together with `runtime.activities`:
+
+```python
+from forkreduce.contrib.temporal import TemporalRuntime
+
+runtime = TemporalRuntime(
+    prefix_store=store,
+    message_store=store,
+    session_factory=restore,
+    prefix="app.",
+    redact_error_details=True,
+)
+async with Worker(
+    client,
+    task_queue="shared-models",
+    workflow_runner=runner,
+    workflows=[*runtime.workflows, OfficialQueryWorkflow],
+    activities=list(runtime.activities),
+):
+    ...
+```
 
 #### Bounded batches and references
 
@@ -769,7 +791,9 @@ Public helpers in `forkreduce.contrib.temporal` are usable from application work
 | `require_query_references(query)` | Copies a query into reference-only mode and rejects inline history. |
 | `validate_query_references(output)` | Checks a successful result has transcript/output references; safe failure records are exempt. |
 | `query_failure(query, error)` | Safe `ActivityError` / `ChildWorkflowError` mapping, without exception text. |
-| `await execute_query(query, options=None, *, on_query_failure="raise", task_queue=None, require_references=False, activity_name="forkreduce.run_query")` | Schedules the query activity, derives retries, and applies the requested failure policy. |
+| `RUN_QUERY_ACTIVITY_NAME`, `MAP_QUERIES_WORKFLOW_NAME`, `QUERY_BATCH_WORKFLOW_NAME`, `FAILURE_TYPES` | Official Temporal activity, workflow, and failure-classification constants. |
+| `TemporalRuntime(...)` / `create_temporal_activities(...)` | Instance-scoped stores, session factories, workflows, and boundary-redacted query activities (`redact_error_details=True` by default) without process-wide globals. |
+| `await execute_query(query, options=None, *, on_query_failure="raise", task_queue=None, require_references=False, activity_name=RUN_QUERY_ACTIVITY_NAME)` | Schedules the query activity, derives retries, and applies the requested failure policy. |
 
 For example, an application can choose a serial batch policy while reusing the same reference/failure contract:
 
