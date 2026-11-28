@@ -86,7 +86,12 @@ def test_temporal_runtime_validates_init_and_registration_arguments() -> None:
     with pytest.raises(ValueError, match="match session.prefix_hash"):
         TemporalRuntime(sessions={"wrong-hash": session})
 
-    runtime = TemporalRuntime(sessions=[session], redact_error_details=True)
+    runtime = TemporalRuntime(sessions=[session], prefix="app.", redact_error_details=True)
+    assert not hasattr(runtime, "names")
+    assert runtime.prefix == "app."
+    assert runtime.activity_name == "app." + RUN_QUERY_ACTIVITY_NAME
+    assert runtime.map_workflow_name == "app." + MAP_QUERIES_WORKFLOW_NAME
+    assert runtime.batch_workflow_name == "app." + QUERY_BATCH_WORKFLOW_NAME
     assert runtime.redact_error_details is True
     runtime.set_redact_error_details(False)
     assert runtime.redact_error_details is False

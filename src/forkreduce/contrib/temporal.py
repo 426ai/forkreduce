@@ -1697,10 +1697,6 @@ class TemporalRuntime:
         return self._names.prefix
 
     @property
-    def names(self) -> TemporalNames:
-        return self._names
-
-    @property
     def activity_name(self) -> str:
         return self._names.activity_name
 

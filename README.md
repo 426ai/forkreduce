@@ -740,7 +740,29 @@ async with Worker(
     )
 ```
 
-`TemporalNames(prefix="app.")` stores only the prefix as serializable data; `activities` / `workflows` are cached worker-local definitions. Names become `app.forkreduce.run_query`, `app.forkreduce.map_queries`, and `app.forkreduce.query_batch`. Empty prefixes return the original definitions. Namespacing preserves sandboxing, child/query IDs, hashes, custom batch choices and application hook names. Use the same documented passthrough sandbox runner for registration and replay. Custom workflows can pass `MapQueriesInput.activity_name` to `execute_query` when using these definitions.
+`TemporalNames(prefix="app.")` stores only the prefix as serializable data; `activities` / `workflows` are cached worker-local definitions for module-level registrations. Names become `app.forkreduce.run_query`, `app.forkreduce.map_queries`, and `app.forkreduce.query_batch`. Empty prefixes return the original definitions. Namespacing preserves sandboxing, child/query IDs, hashes, custom batch choices and application hook names. Use the same documented passthrough sandbox runner for registration and replay. Custom workflows can pass `MapQueriesInput.activity_name` to `execute_query` when using these definitions.
+
+To avoid process-wide mutable `set_*` globals when running isolated workers, bind stores and factories on a `TemporalRuntime` and register `runtime.workflows` together with `runtime.activities`:
+
+```python
+from forkreduce.contrib.temporal import TemporalRuntime
+
+runtime = TemporalRuntime(
+    prefix_store=store,
+    message_store=store,
+    session_factory=restore,
+    prefix="app.",
+    redact_error_details=True,
+)
+async with Worker(
+    client,
+    task_queue="shared-models",
+    workflow_runner=runner,
+    workflows=[*runtime.workflows, OfficialQueryWorkflow],
+    activities=list(runtime.activities),
+):
+    ...
+```
 
 #### Bounded batches and references
 
