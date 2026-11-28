@@ -26,7 +26,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from functools import cache
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Final, Literal, TypeVar, cast
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
@@ -38,9 +38,12 @@ from temporalio.exceptions import (
     TimeoutError,
     is_cancelled_exception,
 )
+from temporalio.exceptions import (
+    CancelledError as TemporalCancelledError,
+)
 
 with workflow.unsafe.imports_passed_through():
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from pydantic import BaseModel, JsonValue, TypeAdapter
     from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
@@ -87,6 +90,20 @@ with workflow.unsafe.imports_passed_through():
     from forkreduce.temporal_options import ActivityOptions
 
 _T = TypeVar("_T")
+
+RUN_QUERY_ACTIVITY_NAME: Final[str] = "forkreduce.run_query"
+MAP_QUERIES_WORKFLOW_NAME: Final[str] = "forkreduce.map_queries"
+QUERY_BATCH_WORKFLOW_NAME: Final[str] = "forkreduce.query_batch"
+FAILURE_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "validation",
+        "transport",
+        "permanent",
+        "budget",
+        "session_factory_missing",
+        "ref_namespace_mismatch",
+    }
+)
 
 
 class InMemoryMessageStore:
@@ -237,6 +254,7 @@ SessionFactory = Callable[[FrozenPrefix], Session | Awaitable[Session]]
 _FACTORIES: dict[str, SessionFactory] = {}
 _DEFAULT_FACTORY: SessionFactory | None = None
 _PREFIX_STORE: Store | None = None
+_REDACT_ERROR_DETAILS: bool = False
 
 
 async def freeze_prefix(
@@ -377,6 +395,31 @@ def execution_fingerprint(session: Session) -> str:
     return json.dumps(payload, sort_keys=True, default=str)
 
 
+def _store_session_registration(
+    session: Session,
+    sessions: dict[str, Session],
+    fingerprints: dict[str, str],
+) -> str:
+    key = session.prefix_hash
+    fingerprint = execution_fingerprint(session)
+    current = fingerprints.get(key)
+    if current is not None and current != fingerprint:
+        raise ForkReduceError(
+            "A session with this prefix_hash is already registered with a different model, "
+            "model settings, profile, or policy. "
+            "Call unregister_session before registering a different execution config."
+        )
+    registered = sessions.get(key)
+    if registered is not None and registered.output_validator is not session.output_validator:
+        raise ForkReduceError(
+            "A session with this prefix_hash is already registered with a different output validator. "
+            "Call unregister_session before registering a different validator."
+        )
+    sessions[key] = session
+    fingerprints[key] = fingerprint
+    return key
+
+
 def register_session(session: Session) -> str:
     """Make ``session`` available to activities in this process. Returns its prefix hash.
 
@@ -387,24 +430,7 @@ def register_session(session: Session) -> str:
     Call :func:`unregister_session` before replacing a validator; callable names
     in serialized fingerprints cannot distinguish closures or callable instances.
     """
-    key = session.prefix_hash
-    fingerprint = execution_fingerprint(session)
-    current = _FINGERPRINTS.get(key)
-    if current is not None and current != fingerprint:
-        raise ForkReduceError(
-            "A session with this prefix_hash is already registered with a different model, "
-            "model settings, profile, or policy. "
-            "Call unregister_session before registering a different execution config."
-        )
-    registered = _SESSIONS.get(key)
-    if registered is not None and registered.output_validator is not session.output_validator:
-        raise ForkReduceError(
-            "A session with this prefix_hash is already registered with a different output validator. "
-            "Call unregister_session before registering a different validator."
-        )
-    _SESSIONS[key] = session
-    _FINGERPRINTS[key] = fingerprint
-    return key
+    return _store_session_registration(session, _SESSIONS, _FINGERPRINTS)
 
 
 def unregister_session(prefix_hash: str) -> None:
@@ -418,6 +444,14 @@ def set_message_store(store: Store | None) -> None:
     """Install the transcript/output store. ``None`` inlines direct-map results."""
     global _STORE
     _STORE = store
+
+
+def set_redact_error_details(enabled: bool) -> None:
+    """Configure whether module-level query activities sanitize all raised errors."""
+    if type(enabled) is not bool:
+        raise TypeError("redact_error_details must be a bool")
+    global _REDACT_ERROR_DETAILS
+    _REDACT_ERROR_DETAILS = enabled
 
 
 def activity_id(prefix_hash: str, query_id: str) -> str:
@@ -666,16 +700,86 @@ def _query_store_context(kind: StoreKind, payload: QueryActivityInput, namespace
     )
 
 
-async def _load_prefix(payload: QueryActivityInput) -> FrozenPrefix | None:
+_MAX_RETRY_DELAY: Final[timedelta] = timedelta(seconds=315_576_000_000)
+_UNSET: Final[object] = object()
+
+
+def _safe_retry_delay(value: object) -> timedelta | None:
+    if type(value) is not timedelta or value < timedelta(0) or value > _MAX_RETRY_DELAY:
+        return None
+    return value
+
+
+def sanitize_query_activity_error(
+    error: BaseException,
+    *,
+    query_id: str | None = None,
+) -> ApplicationError:
+    """Convert any query activity exception into a payload-free ``ApplicationError``.
+
+    Never stringifies ``error`` or retains ``__cause__`` / ``__context__`` chains.
+    Only allowlisted failure types and bounded numeric/boolean/query metadata survive.
+    """
+    failure_type = "unexpected"
+    non_retryable = False
+    next_retry_delay: timedelta | None = None
+    observed_attempt: int | None = None
+    feedback_retries_used: int | None = None
+
+    if type(error) is ApplicationError:
+        raw_type = error.type
+        if type(raw_type) is str and raw_type in FAILURE_TYPES:
+            failure_type = raw_type
+        if type(error.non_retryable) is bool:
+            non_retryable = error.non_retryable
+        next_retry_delay = _safe_retry_delay(error.next_retry_delay)
+        if type(error.details) is tuple:
+            for item in error.details:
+                if type(item) is dict:
+                    raw_attempt = item.get("forkreduce_attempt")
+                    if type(raw_attempt) is int and raw_attempt >= 0:
+                        observed_attempt = raw_attempt
+                    raw_feedback = item.get("feedback_retries_used")
+                    if type(raw_feedback) is int and raw_feedback >= 0:
+                        feedback_retries_used = raw_feedback
+
+    attempt = observed_attempt if observed_attempt is not None else _attempt_detail()["forkreduce_attempt"]
+    safe_meta: dict[str, str | int | bool] = {
+        "forkreduce_attempt": attempt,
+        "attempt": attempt,
+        "retryable": not non_retryable,
+    }
+    if type(query_id) is str and 0 < len(query_id) <= 256:
+        safe_meta["query_id"] = query_id
+    if feedback_retries_used is not None:
+        safe_meta["feedback_retries_used"] = feedback_retries_used
+
+    details: tuple[Any, ...] = (failure_type, safe_meta) if failure_type in FAILURE_TYPES else (safe_meta,)
+    return ApplicationError(
+        _SAFE_ACTIVITY_ERROR_MESSAGES[failure_type],
+        *details,
+        type=failure_type,
+        non_retryable=non_retryable,
+        next_retry_delay=next_retry_delay,
+    )
+
+
+async def _load_prefix(
+    payload: QueryActivityInput,
+    *,
+    prefix_store: Store | None | object = _UNSET,
+    redact: bool = False,
+) -> FrozenPrefix | None:
     """Read with query metadata before snapshot routing metadata is available."""
+    resolved_prefix_store = _PREFIX_STORE if prefix_store is _UNSET else cast("Store | None", prefix_store)
     snapshot: FrozenPrefix | None = None
     if payload.prefix_ref is not None:
-        if _PREFIX_STORE is None:
+        if resolved_prefix_store is None:
             raise _permanent("prefix_ref was set but this worker has no prefix store")
         try:
             raw = json.loads(
                 await store_get(
-                    _PREFIX_STORE,
+                    resolved_prefix_store,
                     payload.prefix_ref,
                     context=_query_store_context("prefix", payload, ref_namespace(payload.meta)),
                 )
@@ -689,7 +793,8 @@ async def _load_prefix(payload: QueryActivityInput) -> FrozenPrefix | None:
             if snapshot.prefix_hash != payload.prefix_hash:
                 raise ValueError("prefix_ref does not match the requested prefix_hash")
         except (KeyError, ValueError, TypeError) as exc:
-            raise _permanent(f"Invalid or missing frozen prefix: {exc}") from exc
+            message = "Invalid or missing frozen prefix." if redact else f"Invalid or missing frozen prefix: {exc}"
+            raise _permanent(message) from None
         query_namespace = ref_namespace(payload.meta)
         snapshot_namespace = ref_namespace(snapshot.app_meta)
         if query_namespace and snapshot_namespace and query_namespace != snapshot_namespace:
@@ -713,19 +818,36 @@ def _validate_session_layout(session: Session, snapshot: FrozenPrefix | None) ->
         raise _permanent("Worker session query layout does not match the frozen configuration")
 
 
-async def _resolve_session(payload: QueryActivityInput, *, snapshot: FrozenPrefix | None = None) -> Session:
+async def _resolve_session(
+    payload: QueryActivityInput,
+    *,
+    snapshot: FrozenPrefix | None = None,
+    prefix_store: Store | None | object = _UNSET,
+    sessions: Mapping[str, Session] | object = _UNSET,
+    factories: Mapping[str, SessionFactory] | object = _UNSET,
+    default_factory: SessionFactory | None | object = _UNSET,
+    redact: bool = False,
+) -> Session:
+    resolved_sessions = _SESSIONS if sessions is _UNSET else cast(Mapping[str, Session], sessions)
+    resolved_factories = _FACTORIES if factories is _UNSET else cast(Mapping[str, SessionFactory], factories)
+    resolved_default = _DEFAULT_FACTORY if default_factory is _UNSET else cast("SessionFactory | None", default_factory)
     if snapshot is None:
-        snapshot = await _load_prefix(payload)
-    session = _SESSIONS.get(payload.prefix_hash)
+        snapshot = await _load_prefix(payload, prefix_store=prefix_store, redact=redact)
+    session = resolved_sessions.get(payload.prefix_hash)
     if session is not None:
         _validate_session_layout(session, snapshot)
         return session
-    factory = _FACTORIES.get(payload.prefix_hash)
+    factory = resolved_factories.get(payload.prefix_hash)
     if factory is None:
-        factory = _DEFAULT_FACTORY
+        factory = resolved_default
     if factory is None:
+        missing_msg = (
+            "No session or factory is registered for this query prefix."
+            if redact
+            else f"No session or factory registered for prefix {payload.prefix_hash}"
+        )
         raise ApplicationError(
-            f"No session or factory registered for prefix {payload.prefix_hash}",
+            missing_msg,
             "session_factory_missing",
             _attempt_detail(),
             type="session_factory_missing",
@@ -749,7 +871,8 @@ async def _resolve_session(payload: QueryActivityInput, *, snapshot: FrozenPrefi
         if session.prefix_hash != payload.prefix_hash or actual != payload.prefix_hash:
             raise ValueError("Reconstructed session does not match the frozen prefix hash")
     except (ForkReduceError, ValueError, TypeError) as exc:
-        raise _permanent(f"Cannot reconstruct frozen prefix: {exc}") from exc
+        message = "Cannot reconstruct frozen prefix." if redact else f"Cannot reconstruct frozen prefix: {exc}"
+        raise _permanent(message) from None
     _validate_session_layout(session, snapshot)
     return session
 
@@ -777,12 +900,44 @@ async def heartbeat_while(awaitable: Awaitable[_T], heartbeat_timeout: float | N
             await task
 
 
-async def execute_query_activity(payload: QueryActivityInput) -> QueryActivityOutput:
+async def execute_query_activity(
+    payload: QueryActivityInput,
+    *,
+    redact_error_details: bool | None = None,
+    runtime: TemporalRuntime | None = None,
+) -> QueryActivityOutput:
     """Run one attempt, heartbeating across reference I/O, factory, and model awaits."""
-    options = payload.activity_options
-    return await heartbeat_while(
-        _execute_query_activity(payload), options.heartbeat_timeout if options is not None else None
+    redact = (
+        redact_error_details
+        if redact_error_details is not None
+        else runtime.redact_error_details
+        if runtime is not None
+        else _REDACT_ERROR_DETAILS
     )
+    if type(redact) is not bool:
+        raise TypeError("redact_error_details must be a bool")
+    options = payload.activity_options if isinstance(payload, QueryActivityInput) else None
+    heartbeat_timeout = options.heartbeat_timeout if options is not None else None
+    if not redact:
+        return await heartbeat_while(
+            _execute_query_activity(payload, runtime=runtime, redact=False),
+            heartbeat_timeout,
+        )
+    try:
+        return await heartbeat_while(
+            _execute_query_activity(payload, runtime=runtime, redact=True),
+            heartbeat_timeout,
+        )
+    except (asyncio.CancelledError, TemporalCancelledError):
+        raise
+    except Exception as error:
+        if is_cancelled_exception(error):
+            raise
+        safe_query_id = (
+            payload.query_id if isinstance(payload, QueryActivityInput) and type(payload.query_id) is str else None
+        )
+        safe_error = sanitize_query_activity_error(error, query_id=safe_query_id)
+    raise safe_error
 
 
 def _check_spec_namespace(left: str | None, right: str | None) -> None:
@@ -796,21 +951,27 @@ def _check_spec_namespace(left: str | None, right: str | None) -> None:
         )
 
 
-async def _resolve_output_spec(payload: QueryActivityInput, namespace: str | None) -> OutputSpec | None:
+async def _resolve_output_spec(
+    payload: QueryActivityInput,
+    namespace: str | None,
+    *,
+    message_store: Store | None | object = _UNSET,
+) -> OutputSpec | None:
+    resolved_message_store = _STORE if message_store is _UNSET else cast("Store | None", message_store)
     reference = payload.output_spec
     if not isinstance(reference, OutputSpecRef):
         return reference
     _check_spec_namespace(namespace, reference.namespace)
-    if _STORE is None:
+    if resolved_message_store is None:
         raise _permanent("OutputSpec references require a message store on this worker")
     try:
         encoded = await store_get(
-            _STORE,
+            resolved_message_store,
             reference.ref,
             context=_query_store_context("output_spec", payload, namespace or reference.namespace),
         )
-    except KeyError as exc:
-        raise _permanent("OutputSpec reference blob is missing") from exc
+    except KeyError:
+        raise _permanent("OutputSpec reference blob is missing") from None
     try:
         if hashlib.sha256(encoded).hexdigest() != reference.sha256:
             raise ValueError("OutputSpec reference digest does not match its blob")
@@ -823,17 +984,28 @@ async def _resolve_output_spec(payload: QueryActivityInput, namespace: str | Non
         if spec.name != reference.name:
             raise ValueError("OutputSpec reference name does not match its blob")
         return spec
-    except (KeyError, ValueError, TypeError) as exc:
-        raise _permanent("Invalid OutputSpec reference blob or identity") from exc
+    except (KeyError, ValueError, TypeError):
+        raise _permanent("Invalid OutputSpec reference blob or identity") from None
 
 
-async def _execute_query_activity(payload: QueryActivityInput) -> QueryActivityOutput:
+async def _execute_query_activity(
+    payload: QueryActivityInput,
+    *,
+    runtime: TemporalRuntime | None = None,
+    redact: bool = False,
+) -> QueryActivityOutput:
     """Activity work inside the single outer heartbeat lifetime."""
-    if payload.require_references and _STORE is None:
+    prefix_store = runtime.prefix_store if runtime is not None else _PREFIX_STORE
+    message_store = runtime.message_store if runtime is not None else _STORE
+    sessions = runtime._sessions if runtime is not None else _SESSIONS
+    factories = runtime._factories if runtime is not None else _FACTORIES
+    default_factory = runtime.default_session_factory if runtime is not None else _DEFAULT_FACTORY
+
+    if payload.require_references and message_store is None:
         raise _permanent("Batch activities require a message store for transcript and output references")
     if payload.require_references and payload.history_json is not None:
         raise _permanent("Batch continuations require history_ref, not history_json")
-    snapshot = await _load_prefix(payload)
+    snapshot = await _load_prefix(payload, prefix_store=prefix_store, redact=redact)
     namespace = (
         ref_namespace(payload.meta)
         if "ref_namespace" in payload.meta
@@ -841,12 +1013,25 @@ async def _execute_query_activity(payload: QueryActivityInput) -> QueryActivityO
         if snapshot is not None
         else None
     )
-    session = await _resolve_session(payload, snapshot=snapshot)
+    session = await _resolve_session(
+        payload,
+        snapshot=snapshot,
+        prefix_store=prefix_store,
+        sessions=sessions,
+        factories=factories,
+        default_factory=default_factory,
+        redact=redact,
+    )
     # Resolve once per attempt; native feedback reuses this local specification.
-    spec = await _resolve_output_spec(payload, namespace)
+    spec = await _resolve_output_spec(payload, namespace, message_store=message_store)
     output_type = spec or session.output_types.get(payload.output_name)
     if output_type is None:
-        raise _permanent(f"Output {payload.output_name!r} is not registered on this session")
+        msg = (
+            "Requested output is not registered on this session."
+            if redact
+            else f"Output {payload.output_name!r} is not registered on this session"
+        )
+        raise _permanent(msg)
     if payload.output_spec is not None and payload.output_spec.name != payload.output_name:
         raise _permanent("output_name does not match output_spec.name")
     history: list[ModelMessage] | None = None
@@ -855,12 +1040,14 @@ async def _execute_query_activity(payload: QueryActivityInput) -> QueryActivityO
     if payload.history_json is not None:
         history = list(ModelMessagesTypeAdapter.validate_json(payload.history_json))
     elif payload.history_ref is not None:
-        if _STORE is None:
+        if message_store is None:
             raise _permanent("history_ref was set but this worker has no message store")
         history = list(
             ModelMessagesTypeAdapter.validate_json(
                 await store_get(
-                    _STORE, payload.history_ref, context=_query_store_context("history", payload, namespace)
+                    message_store,
+                    payload.history_ref,
+                    context=_query_store_context("history", payload, namespace),
                 )
             )
         )
@@ -878,15 +1065,15 @@ async def _execute_query_activity(payload: QueryActivityInput) -> QueryActivityO
         session.prepare_query(query)
         result = await session.run_once(query)
     except ForkReduceError as exc:
-        raise _permanent(str(exc)) from exc
+        raise _permanent("Query failed permanently." if redact else str(exc)) from None
     if result.failure is not None:
         raise to_application_error(result.failure, feedback_retries_used=result.feedback_retries_used)
     dumped = ModelMessagesTypeAdapter.dump_json(result.messages)
     messages_ref: str | None = None
     messages_json: str | None = None
-    if _STORE is not None:
+    if message_store is not None:
         messages_ref = await store_put(
-            _STORE,
+            message_store,
             f"{payload.prefix_hash}:{payload.query_id}",
             dumped,
             context=_query_store_context("messages", payload, namespace),
@@ -902,9 +1089,9 @@ async def _execute_query_activity(payload: QueryActivityInput) -> QueryActivityO
     elif isinstance(result.output, dict):
         output_json = json.dumps(result.output, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         output_name = payload.output_name
-    if output_json is not None and _STORE is not None and payload.require_references:
+    if output_json is not None and message_store is not None and payload.require_references:
         output_ref = await store_put(
-            _STORE,
+            message_store,
             f"output:{payload.prefix_hash}:{payload.query_id}",
             output_json.encode(),
             context=_query_store_context("output", payload, namespace),
@@ -926,7 +1113,7 @@ async def _execute_query_activity(payload: QueryActivityInput) -> QueryActivityO
     )
 
 
-@activity.defn(name="forkreduce.run_query")
+@activity.defn(name=RUN_QUERY_ACTIVITY_NAME)
 async def run_query_activity(payload: QueryActivityInput) -> QueryActivityOutput:
     """Temporal activity entrypoint. One attempt; raise to retry."""
     return await execute_query_activity(payload)
@@ -958,7 +1145,7 @@ class MapQueriesInput:
     max_rounds: int = 1
     batch_workflow: str | None = None
     batch_index: int = 0
-    activity_name: str = "forkreduce.run_query"
+    activity_name: str = RUN_QUERY_ACTIVITY_NAME
 
 
 def activity_timeout_options(options: ActivityOptions | None) -> dict[str, Any]:
@@ -1017,16 +1204,16 @@ _APPLICATION_ERROR_MESSAGES: dict[FailureKind, str] = {
     FailureKind.PERMANENT: _FAILURE_MESSAGES["permanent"],
     FailureKind.BUDGET: _FAILURE_MESSAGES["budget"],
 }
-_FAILURE_TYPES = frozenset(
-    {
-        "validation",
-        "transport",
-        "permanent",
-        "budget",
-        "session_factory_missing",
-        "ref_namespace_mismatch",
-    }
-)
+_SAFE_ACTIVITY_ERROR_MESSAGES: dict[str, str] = {
+    "validation": _APPLICATION_ERROR_MESSAGES[FailureKind.VALIDATION],
+    "transport": _APPLICATION_ERROR_MESSAGES[FailureKind.TRANSPORT],
+    "permanent": _APPLICATION_ERROR_MESSAGES[FailureKind.PERMANENT],
+    "budget": _APPLICATION_ERROR_MESSAGES[FailureKind.BUDGET],
+    "session_factory_missing": "No session or factory is registered for this query prefix.",
+    "ref_namespace_mismatch": "Query and reference namespaces do not match.",
+    "unexpected": "Query activity failed with an unexpected error.",
+}
+_FAILURE_TYPES = FAILURE_TYPES
 
 
 def query_failure(payload: QueryActivityInput, error: ActivityError | ChildWorkflowError) -> QueryActivityOutput:
@@ -1104,7 +1291,7 @@ async def execute_query(
     on_query_failure: Literal["raise", "return"] = "raise",
     task_queue: str | None = None,
     require_references: bool = False,
-    activity_name: str = "forkreduce.run_query",
+    activity_name: str = RUN_QUERY_ACTIVITY_NAME,
 ) -> QueryActivityOutput:
     """Schedule a query in a workflow, optionally mapping terminal errors safely.
 
@@ -1284,7 +1471,7 @@ async def _run_queries(queries: list[QueryActivityInput], config: MapQueriesInpu
     return [*first, *await asyncio.gather(*(bounded(query) for query in queries))]
 
 
-@workflow.defn(name="forkreduce.query_batch")
+@workflow.defn(name=QUERY_BATCH_WORKFLOW_NAME)
 class QueryBatchWorkflow:
     """Execute one bounded batch with no inline transcripts or structured outputs."""
 
@@ -1297,7 +1484,7 @@ class QueryBatchWorkflow:
         return await _run_queries(queries, inputs)
 
 
-@workflow.defn(name="forkreduce.map_queries")
+@workflow.defn(name=MAP_QUERIES_WORKFLOW_NAME)
 class MapQueriesWorkflow:
     """Map queries directly or through bounded, ordered child batches.
 
@@ -1330,7 +1517,7 @@ class MapQueriesWorkflow:
             async with slots:
                 try:
                     outputs: list[QueryActivityOutput] = await workflow.execute_child_workflow(
-                        config.batch_workflow or "forkreduce.query_batch",
+                        config.batch_workflow or QUERY_BATCH_WORKFLOW_NAME,
                         replace(
                             config,
                             queries=items,
@@ -1379,15 +1566,15 @@ class TemporalNames:
 
     @property
     def activity_name(self) -> str:
-        return self.prefix + "forkreduce.run_query"
+        return self.prefix + RUN_QUERY_ACTIVITY_NAME
 
     @property
     def map_workflow_name(self) -> str:
-        return self.prefix + "forkreduce.map_queries"
+        return self.prefix + MAP_QUERIES_WORKFLOW_NAME
 
     @property
     def batch_workflow_name(self) -> str:
-        return self.prefix + "forkreduce.query_batch"
+        return self.prefix + QUERY_BATCH_WORKFLOW_NAME
 
     @property
     def activities(self) -> tuple[Callable[[QueryActivityInput], Awaitable[QueryActivityOutput]], ...]:
@@ -1455,3 +1642,161 @@ def _temporal_definitions(
         workflow.defn(name=names.map_workflow_name)(NamedMapQueriesWorkflow),
         workflow.defn(name=names.batch_workflow_name)(NamedQueryBatchWorkflow),
     )
+
+
+class TemporalRuntime:
+    """Instance-scoped Temporal worker bindings without process-wide mutable globals."""
+
+    def __init__(
+        self,
+        *,
+        prefix_store: Store | None = None,
+        message_store: Store | None = None,
+        session_factory: SessionFactory | None = None,
+        default_session_factory: SessionFactory | None = None,
+        sessions: Sequence[Session] | Mapping[str, Session] | None = None,
+        session_factories: Mapping[str, SessionFactory] | None = None,
+        prefix: str = "",
+        redact_error_details: bool = True,
+    ) -> None:
+        if session_factory is not None and default_session_factory is not None:
+            raise ValueError("Pass only one of session_factory and default_session_factory")
+        if type(redact_error_details) is not bool:
+            raise TypeError("redact_error_details must be a bool")
+        self._prefix_store = prefix_store
+        self._message_store = message_store
+        self._default_factory = session_factory if session_factory is not None else default_session_factory
+        self._sessions: dict[str, Session] = {}
+        self._fingerprints: dict[str, str] = {}
+        self._factories: dict[str, SessionFactory] = {}
+        self._names = TemporalNames(prefix=prefix)
+        self._redact_error_details = redact_error_details
+
+        if sessions is not None:
+            if isinstance(sessions, Mapping):
+                for expected_hash, item in sessions.items():
+                    if item.prefix_hash != expected_hash:
+                        raise ValueError("Registered session mapping key must match session.prefix_hash")
+                    self.register_session(item)
+            else:
+                for item in sessions:
+                    self.register_session(item)
+
+        if session_factories is not None:
+            for prefix_hash, factory in session_factories.items():
+                self.register_session_factory(prefix_hash, factory)
+
+        @activity.defn(name=self._names.activity_name)
+        async def bound_run_query_activity(payload: QueryActivityInput) -> QueryActivityOutput:
+            return await self.execute_query_activity(payload)
+
+        self._run_query_activity = bound_run_query_activity
+
+    @property
+    def prefix(self) -> str:
+        return self._names.prefix
+
+    @property
+    def names(self) -> TemporalNames:
+        return self._names
+
+    @property
+    def activity_name(self) -> str:
+        return self._names.activity_name
+
+    @property
+    def map_workflow_name(self) -> str:
+        return self._names.map_workflow_name
+
+    @property
+    def batch_workflow_name(self) -> str:
+        return self._names.batch_workflow_name
+
+    @property
+    def prefix_store(self) -> Store | None:
+        return self._prefix_store
+
+    @property
+    def message_store(self) -> Store | None:
+        return self._message_store
+
+    @property
+    def default_session_factory(self) -> SessionFactory | None:
+        return self._default_factory
+
+    @property
+    def redact_error_details(self) -> bool:
+        return self._redact_error_details
+
+    @property
+    def run_query_activity(self) -> Callable[[QueryActivityInput], Awaitable[QueryActivityOutput]]:
+        return self._run_query_activity
+
+    @property
+    def activities(self) -> tuple[Callable[[QueryActivityInput], Awaitable[QueryActivityOutput]], ...]:
+        return (self._run_query_activity,)
+
+    @property
+    def workflows(self) -> tuple[type[MapQueriesWorkflow], type[QueryBatchWorkflow]]:
+        return self._names.workflows
+
+    def set_prefix_store(self, store: Store | None) -> None:
+        self._prefix_store = store
+
+    def set_message_store(self, store: Store | None) -> None:
+        self._message_store = store
+
+    def set_default_session_factory(self, factory: SessionFactory | None) -> None:
+        self._default_factory = factory
+
+    def set_redact_error_details(self, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise TypeError("redact_error_details must be a bool")
+        self._redact_error_details = enabled
+
+    def register_session_factory(self, prefix_hash: str, factory: SessionFactory) -> None:
+        self._factories[prefix_hash] = factory
+
+    def register_session(self, session: Session) -> str:
+        return _store_session_registration(session, self._sessions, self._fingerprints)
+
+    def unregister_session(self, prefix_hash: str) -> None:
+        self._sessions.pop(prefix_hash, None)
+        self._fingerprints.pop(prefix_hash, None)
+        self._factories.pop(prefix_hash, None)
+
+    async def execute_query_activity(
+        self,
+        payload: QueryActivityInput,
+        *,
+        redact_error_details: bool | None = None,
+    ) -> QueryActivityOutput:
+        return await execute_query_activity(
+            payload,
+            redact_error_details=redact_error_details,
+            runtime=self,
+        )
+
+
+def create_temporal_activities(
+    *,
+    prefix_store: Store | None = None,
+    message_store: Store | None = None,
+    session_factory: SessionFactory | None = None,
+    default_session_factory: SessionFactory | None = None,
+    sessions: Sequence[Session] | Mapping[str, Session] | None = None,
+    session_factories: Mapping[str, SessionFactory] | None = None,
+    prefix: str = "",
+    redact_error_details: bool = True,
+) -> tuple[Callable[[QueryActivityInput], Awaitable[QueryActivityOutput]], ...]:
+    """Construct Temporal query activity callables bound to isolated stores and factories."""
+    return TemporalRuntime(
+        prefix_store=prefix_store,
+        message_store=message_store,
+        session_factory=session_factory,
+        default_session_factory=default_session_factory,
+        sessions=sessions,
+        session_factories=session_factories,
+        prefix=prefix,
+        redact_error_details=redact_error_details,
+    ).activities
